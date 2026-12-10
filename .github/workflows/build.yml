@@ -27,6 +27,31 @@ jobs:
             21
             25
       - uses: gradle/actions/setup-gradle@v4
+      - name: Check out Flashback Legacy source
+        if: matrix.minecraft == '1.8.9'
+        uses: actions/checkout@v4
+        with:
+          repository: Polyfrost/flashback-legacy
+          ref: 092276de4028d99c48e27857529c5f61f69bf9e3
+          path: .ci/flashback-legacy
+      - name: Build the 1.8.9 prerequisite
+        if: matrix.minecraft == '1.8.9'
+        shell: bash
+        run: |
+          cd .ci/flashback-legacy
+          ./gradlew remapJar patchFlashback compileStubs --no-daemon
+          version='0.1.0+1.8.9'
+          install_artifact() {
+            local name="$1" jar="$2" dir="$HOME/.m2/repository/org/polyfrost/$1/$version"
+            mkdir -p "$dir"
+            cp "$jar" "$dir/$name-$version.jar"
+            cat > "$dir/$name-$version.pom" <<POM
+          <project><modelVersion>4.0.0</modelVersion><groupId>org.polyfrost</groupId><artifactId>$name</artifactId><version>$version</version></project>
+          POM
+          }
+          install_artifact flashback_legacy "build/libs/flashback_legacy-$version.jar"
+          install_artifact flashback_legacy-patched-flashback build/flashback/compile/flashback-patched.jar
+          install_artifact flashback_legacy-stubs build/flashback/compile-stubs.jar
       - name: Build and test
         run: ./gradlew ":${{ matrix.minecraft }}:build" ":${{ matrix.minecraft }}:buildAndCollect" --no-daemon --configure-on-demand --info
       - name: Collect mod jar
