@@ -85,17 +85,12 @@ object Recorder {
 		}
 		val version = SharedConstants.getCurrentVersion()
 		val header = ReplayHeader(
-			//? if >=1.21.10 {
+			//? if >=1.21.11 {
 			version.protocolVersion(),
 			version.name(),
 			profile.id(),
 			profile.name(),
-			//?} elif >=1.21.8 {
-			/*version.protocolVersion(),
-			version.name(),
-			profile.id,
-			profile.name,
-			*///?} else {
+			//?} else {
 			/*version.protocolVersion,
 			version.name,
 			profile.id,
@@ -147,9 +142,7 @@ object Recorder {
 		LocalEvents.pollLoops()
 		currentTick++
 		if (pendingClips.isNotEmpty()) writeDueClips()
-		val target = writer
-		target?.let(::writeWindowSize)
-		Thumbnails.tick(currentTick) { if (writer === target) target?.write(ReplayFile.THUMBNAIL, currentTick, it) }
+		writer?.let(::writeWindowSize)
 	}
 
 	private fun writeWindowSize(writer: ReplayWriter) {
@@ -196,6 +189,10 @@ object Recorder {
 		val tick = currentTick
 		val opus = OpusFrames.encode(stream, pcm, stereo) ?: return
 		writer.write(ReplayFile.VOICE, tick, encodeVoice(VoiceFrame(stream, track, stereo, position, opus)))
+	}
+
+	fun writeChatLine(payload: ByteArray) {
+		writer?.write(ReplayFile.CHAT_LINE, currentTick, payload)
 	}
 
 	fun writeHighlight(colour: Int, description: String) {

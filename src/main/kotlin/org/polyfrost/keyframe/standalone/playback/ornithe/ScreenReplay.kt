@@ -10,19 +10,40 @@ import net.minecraft.client.gui.screen.menu.GameMenuScreen
 import net.minecraft.client.gui.widget.ListWidget
 import net.minecraft.client.gui.widget.TextFieldWidget
 import net.minecraft.client.render.Window
+import net.minecraft.client.render.pipeline.RenderTarget
+import net.minecraft.client.render.platform.GLX
 import net.minecraft.client.render.platform.GlStateManager
+import net.minecraft.client.render.platform.Lighting
+import net.minecraft.client.render.vertex.DefaultVertexFormat
+import net.minecraft.client.render.vertex.Tesselator
 import net.minecraft.item.CreativeModeTab
+import org.polyfrost.keyframe.compat.ChattingCompat
+import org.polyfrost.oneconfig.api.hud.v1.HudManager
 import org.polyfrost.keyframe.standalone.compat.*
 import org.polyfrost.keyframe.standalone.export.PreviewFrame
+import org.polyfrost.keyframe.standalone.mixin.ornithe.Mixin_ChatGui_Chat
 import org.polyfrost.keyframe.standalone.mixin.ornithe.Mixin_CreativeInventoryScreen_ScreenState
 import org.polyfrost.keyframe.standalone.mixin.ornithe.Mixin_CreativePlayerMenu_ScreenState
 import org.polyfrost.keyframe.standalone.mixin.ornithe.Mixin_ListWidget_ScreenState
+import org.lwjgl.BufferUtils
 import org.lwjgl.input.Mouse
+import org.lwjgl.opengl.GL11
+import org.polyfrost.compose.minecraft.screen.ComposeScreen
 
 object ScreenReplay : ScreenReplayCore() {
 	@JvmStatic
 	var drawingPreview: Screen? = null
 		private set
+
+	private val detachedDraw by lazy {
+		val int = Int::class.java
+		val float = Float::class.java
+		runCatching { ComposeScreen::class.java.getMethod("drawDetached", int, int, int, float, float, float) }.getOrNull()
+	}
+
+	private var detachedTarget: RenderTarget? = null
+
+	private val viewport = BufferUtils.createIntBuffer(16)
 
 	override fun applyToScreen(screen: Screen, state: ScreenState) {
 		val creative = screen as? CreativeInventoryScreen
@@ -47,6 +68,9 @@ object ScreenReplay : ScreenReplayCore() {
 			.mapNotNull { runCatching { it.isAccessible = true; it.get(screen) as T? }.getOrNull() }
 			.toList()
 
+	val typing: Boolean
+		get() = Minecraft.getInstance().screen?.let { widgets<TextFieldWidget>(it) }.orEmpty().any { it.isFocused }
+
 	fun sampleState(): ByteArray {
 		val mc = Minecraft.getInstance()
 		val screen = mc.screen
@@ -62,6 +86,10 @@ object ScreenReplay : ScreenReplayCore() {
 				screen?.let { widgets<TextFieldWidget>(it) }.orEmpty().map { redactCommand(it.text) },
 				screen?.let { widgets<ListWidget>(it) }.orEmpty().map { (it as Mixin_ListWidget_ScreenState).`keyframe$getScrollAmount`().toDouble() },
 				mc.profilerChart,
+				ChattingCompat.peeking(),
+				chatScroll,
+				HudManager.allHudsHiddenByKey,
+				hudKeys(),
 			),
 		)
 	}
@@ -84,10 +112,15 @@ object ScreenReplay : ScreenReplayCore() {
 		}
 	}
 
+	override var chatScroll: Int
+		get() = (Minecraft.getInstance().gui.chat as Mixin_ChatGui_Chat).`keyframe$getScroll`()
+		set(value) = (Minecraft.getInstance().gui.chat as Mixin_ChatGui_Chat).`keyframe$setScroll`(value)
+
 	fun previewsChat(): Boolean = previewed is ChatScreen
 
 	@JvmStatic
 	fun drawPreview(deltaTracker: DeltaTracker) {
+		if (FreeCamera.current != null) return
 		val screen = previewed ?: return
 		PreviewFrame.fitGui {
 			val mc = Minecraft.getInstance()
@@ -97,15 +130,62 @@ object ScreenReplay : ScreenReplayCore() {
 				if (screen.width != window.width || screen.height != window.height) screen.init(mc, window.width, window.height)
 				drawingPreview = screen
 				try {
-					screen.render(cursor?.mouseX ?: -1, cursor?.mouseY ?: -1, deltaTracker.getGameTimeDeltaTicks())
+					if (!drawDetached(screen, cursor)) screen.render(cursor?.mouseX ?: -1, cursor?.mouseY ?: -1, deltaTracker.getGameTimeDeltaTicks())
 				} finally {
 					drawingPreview = null
+					Lighting.turnOff()
 				}
 				if (cursor != null) drawCursor(cursor)
 			} catch (e: RuntimeException) {
 				drop(e)
 			}
 		}
+	}
+
+	private fun drawDetached(screen: Screen, cursor: CursorSample?): Boolean {
+		val draw = detachedDraw ?: return false
+		if (screen !is ComposeScreen || !GLX.useFbo()) return false
+		val mc = Minecraft.getInstance()
+		val window = Window(mc)
+		GL11.glGetInteger(GL11.GL_VIEWPORT, viewport)
+		val x = viewport.get(0)
+		val y = viewport.get(1)
+		val width = viewport.get(2)
+		val height = viewport.get(3)
+		if (width <= 0 || height <= 0) return false
+		val target = detachedTarget ?: RenderTarget(width, height, false).also {
+			it.setClearColor(0f, 0f, 0f, 0f)
+			detachedTarget = it
+		}
+		if (target.viewWidth != width || target.viewHeight != height) target.resize(width, height)
+		target.clear()
+		val pointerX = cursor?.let { it.x * width / window.width } ?: Float.NaN
+		val pointerY = cursor?.let { it.y * height / window.height } ?: Float.NaN
+		draw.invoke(screen, target.frameBufferId, width, height, width.toFloat() / mc.width, pointerX, pointerY)
+		mc.renderTarget.bindWrite(false)
+		GlStateManager.viewport(x, y, width, height)
+		blit(target.colorTextureId, window.width.toDouble(), window.height.toDouble())
+		return true
+	}
+
+	private fun blit(texture: Int, width: Double, height: Double) {
+		GlStateManager.enableTexture()
+		GlStateManager.enableBlend()
+		GlStateManager.blendFuncSeparate(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA)
+		GlStateManager.disableAlphaTest()
+		GlStateManager.color4f(1f, 1f, 1f, 1f)
+		GlStateManager.bindTexture(texture)
+		val tesselator = Tesselator.getInstance()
+		val buffer = tesselator.buffer
+		buffer.begin(GL11.GL_QUADS, DefaultVertexFormat.POSITION_TEX)
+		buffer.vertex(0.0, 0.0, 0.0).texture(0.0, 1.0).nextVertex()
+		buffer.vertex(0.0, height, 0.0).texture(0.0, 0.0).nextVertex()
+		buffer.vertex(width, height, 0.0).texture(1.0, 0.0).nextVertex()
+		buffer.vertex(width, 0.0, 0.0).texture(1.0, 1.0).nextVertex()
+		tesselator.end()
+		GlStateManager.enableAlphaTest()
+		GlStateManager.blendFuncSeparate(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO)
+		GlStateManager.disableBlend()
 	}
 
 	override fun pauseScreen() = GameMenuScreen()
@@ -136,10 +216,14 @@ object ScreenReplay : ScreenReplayCore() {
 	fun cursor(deltaTracker: DeltaTracker): CursorSample? =
 		if (Keyframe.previewing) null else sample(deltaTracker, Window(Minecraft.getInstance()))
 
+	@JvmStatic
+	fun showsReplayedScreen(): Boolean = Keyframe.previewing || FreeCamera.current == null
+
 	private fun sample(deltaTracker: DeltaTracker, window: Window): CursorSample? = sample(deltaTracker, window.width, window.height)
 
 	@JvmStatic
 	fun drawCursor(cursor: CursorSample) {
+		if (!showsReplayedScreen()) return
 		val image = SystemCursor.get() ?: return
 		val scale = image.scale / cursor.guiScale
 		GlStateManager.pushMatrix()

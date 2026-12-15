@@ -32,7 +32,9 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import org.polyfrost.keyframe.standalone.recording.Recorder
 import org.polyfrost.keyframe.standalone.recording.ReplayHeader
+import java.nio.ByteBuffer
 import java.util.BitSet
 
 private const val MAX_PACKET_ID = 256
@@ -66,9 +68,6 @@ object Keyframe : KeyframeCore() {
 
 	override fun clearWorld(level: ClientLevel, player: LocalPlayer) {
 		level.entities.toList().filter { it !== player }.forEach { level.removeEntity(it.networkId) }
-		// Replaying chunk packets loads a second chunk object at each loaded position. The old one stays in the
-		// chunk list with its entities, and renderers like Argentum keep drawing them. The player comes out first
-		// so the unload doesn't remove it from the world; it rejoins a chunk on its next tick.
 		if (player.inChunk) level.getChunkAt(player.chunkX, player.chunkZ).removeEntity(player)
 		player.inChunk = false
 		(level.chunkSource as Mixin_ClientChunkCache_Rewind).`keyframe$getChunks`().toList().forEach { level.updateChunk(it.chunkX, it.chunkZ, false) }
@@ -110,6 +109,32 @@ object Keyframe : KeyframeCore() {
 			}
 		}
 		return bytes.toByteArray()
+	}
+
+	private var serverChat = false
+
+	fun addServerChat(add: Runnable) {
+		serverChat = true
+		try {
+			add.run()
+		} finally {
+			serverChat = false
+		}
+	}
+
+	fun acceptsChat(text: Text, id: Int): Boolean {
+		if (serverChat) return true
+		if (active) return false
+		if (Recorder.writing) {
+			Recorder.writeChatLine(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(id).array() + Text.Serializer.toJson(text).toByteArray(Charsets.UTF_8))
+		}
+		return true
+	}
+
+	override fun onChatLine(payload: ByteArray) {
+		val json = String(payload, Int.SIZE_BYTES, payload.size - Int.SIZE_BYTES, Charsets.UTF_8)
+		val text = runCatching { Text.Serializer.fromJson(json) }.getOrNull() ?: return
+		addServerChat { Minecraft.getInstance().gui.chat.addMessage(text, ByteBuffer.wrap(payload).int) }
 	}
 
 	override fun onChatHistory(payload: ByteArray) {

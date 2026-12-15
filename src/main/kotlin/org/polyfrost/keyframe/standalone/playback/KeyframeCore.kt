@@ -73,6 +73,8 @@ abstract class KeyframeCore {
 
 	protected open fun onChatHistory(payload: ByteArray) {}
 
+	protected open fun onChatLine(payload: ByteArray) {}
+
 	private var session: Session? = null
 
 	val active: Boolean
@@ -91,6 +93,9 @@ abstract class KeyframeCore {
 	val previewing: Boolean
 		get() = session?.preview == true
 
+	val file: Path?
+		get() = session?.file
+
 	val silentExport: Boolean
 		get() = session?.export?.audio == false
 
@@ -101,6 +106,9 @@ abstract class KeyframeCore {
 
 	val blocksChat: Boolean
 		get() = active && !replayingChat
+
+	val mutesChatEvents: Boolean
+		get() = session?.let { it.export == null } == true
 
 	val loaded: Boolean
 		get() = Minecraft.getInstance().let { it.level != null && it.gui.screen() !is LevelLoadingScreen } && levelReady
@@ -150,6 +158,8 @@ abstract class KeyframeCore {
 		val session = Session(file, reader, channel, connection, clip, export, preview, entries)
 		session.origin = entryBefore(entries, session.rollTo)
 		this.session = session
+		FreeCamera.reset()
+		export?.let { FreeCamera.load(it.camera, it.cameraEase) }
 		Puppet.begin(sideReader(session))
 		ScreenReplay.begin(sideReader(session))
 		Voice.begin(sideReader(session), export != null)
@@ -157,7 +167,6 @@ abstract class KeyframeCore {
 		started()
 	}
 
-	/** Moves a running preview to [tick] in place, or returns false when it has to start over from another entry point. */
 	fun moveTo(tick: Int): Boolean {
 		val session = session ?: return false
 		val entry = entryBefore(session.entries, tick)
@@ -209,8 +218,6 @@ abstract class KeyframeCore {
 
 	private fun sideReader(session: Session) = ReplayReader(session.file, session.reader.header.protocol).apply { skipBefore(session.origin) }
 
-	// Everything before the origin belongs to an earlier world. Only records that carry state across a world change
-	// get applied, and packet payloads are never copied out of the chunk.
 	private fun skipToOrigin(session: Session) {
 		if (session.origin <= 0) return
 		val entries = EntryTracker()
@@ -235,8 +242,6 @@ abstract class KeyframeCore {
 		if (!previewing || Editor.away || screen is EditorScreen) return true
 		if (screen is LevelLoadingScreen) return !hidesLoadingScreen
 		ScreenReplay.adopt(screen)
-		// The level loading screen may have replaced the editor. Whatever closes it has to put the editor back,
-		// otherwise the replayed world and its menus fill the window until the next tick.
 		if (Minecraft.getInstance().gui.screen() !is EditorScreen) Minecraft.getInstance().gui.setScreen(EditorScreen())
 		return false
 	}
@@ -245,6 +250,7 @@ abstract class KeyframeCore {
 	fun stop(next: Screen = TitleScreen()) {
 		val session = session ?: return
 		this.session = null
+		FreeCamera.reset()
 		if (Export.active) Export.cancel()
 		LocalEvents.clearLoops()
 		session.reader.close()
@@ -342,6 +348,7 @@ abstract class KeyframeCore {
 				ReplayFile.SCREEN_STATE -> ScreenReplay.onState(record)
 				ReplayFile.CHANNEL -> Channels.onRecord(record)
 				ReplayFile.CHAT_HISTORY -> onChatHistory(record.payload)
+				ReplayFile.CHAT_LINE -> onChatLine(record.payload)
 				ReplayFile.SESSION_BREAK -> crossBreak(session)
 			}
 		}

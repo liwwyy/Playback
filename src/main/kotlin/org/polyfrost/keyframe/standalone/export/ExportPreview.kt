@@ -5,10 +5,10 @@ import com.mojang.blaze3d.systems.RenderSystem
 import org.polyfrost.keyframe.standalone.compat.*
 //? if >=26.2 {
 import com.mojang.renderpearl.api.GpuFormat
-//?} elif >=1.21.8 {
+//?} elif >=1.21.11 {
 /*import com.mojang.renderpearl.api.textures.TextureFormat
 *///?}
-//? if >=1.21.8 {
+//? if >=1.21.11 {
 import com.mojang.renderpearl.api.textures.GpuTexture
 import com.mojang.renderpearl.api.textures.GpuTextureView
 //?}
@@ -63,7 +63,10 @@ internal class ExportPreview(private val showFrame: Boolean) : AutoCloseable {
 		image.fillRect(0, 0, width, height, BLACK)
 		if (showFrame && hasFrame) drawFrame(image, pixels, frameWidth, frameHeight, nv12)
 		drawLines(image, lines)
-		RenderSystem.getDevice().createCommandEncoder().writeToTexture(texture!!, image)
+		//? if >=26.4 {
+		image.writeToGpuTexture(RenderSystem.getDevice().createCommandEncoder(), texture!!)
+		//?} else
+		//RenderSystem.getDevice().createCommandEncoder().writeToTexture(texture!!, image)
 	}
 
 	override fun close() {

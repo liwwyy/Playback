@@ -7,6 +7,8 @@ import org.polyfrost.keyframe.standalone.recording.ReplayFile
 import org.polyfrost.keyframe.standalone.recording.ReplayHeader
 import org.polyfrost.keyframe.standalone.recording.ReplayWriter
 import org.polyfrost.keyframe.standalone.recording.Thumbnail
+import org.polyfrost.keyframe.standalone.recording.thumbnailAt
+import org.polyfrost.keyframe.standalone.recording.thumbnailOrLatest
 import org.polyfrost.keyframe.standalone.recording.activityPeak
 import org.polyfrost.keyframe.standalone.recording.encodeClip
 import org.polyfrost.keyframe.standalone.recording.encodeHighlight
@@ -118,7 +120,7 @@ class TimelineTest {
 
 	@Test
 	fun titleLaneSitsBetweenRulerAndClips() {
-		val layout = Layout(listOf(a), listOf(TimelineTitle("Hi", 20, 60)), 1f, 10f, 10f, 5f, 20f)
+		val layout = Layout(listOf(a), listOf(TimelineTitle("Hi", 20, 60)), 1f, 10f, 10f, 0f, 5f, 20f, 4f)
 		assertEquals(Hit.Title(0), layout.hit(Offset(40f, 15f)))
 		assertEquals(Hit.TitleEdge(0, true), layout.hit(Offset(58f, 15f)))
 		assertEquals(Hit.Ruler, layout.hit(Offset(80f, 15f)))
@@ -126,13 +128,28 @@ class TimelineTest {
 	}
 
 	@Test
-	fun thumbnailsPickTheLatestFrameAtOrBeforeATick() {
-		val thumbnails = listOf(Thumbnail(100, ByteArray(0)), Thumbnail(200, ByteArray(0)))
+	fun cameraLaneHitsTheNearestKeyInsideTheClip() {
+		val keyed = a.copy(camera = listOf(CameraKey(120, CameraPose(0.0, 0.0, 0.0, 0f, 0f)), CameraKey(500, CameraPose(0.0, 0.0, 0.0, 0f, 0f))))
+		val layout = Layout(listOf(keyed), emptyList(), 1f, 10f, 0f, 10f, 5f, 20f, 4f)
+		assertEquals(Hit.CameraKey(KeyRef(0, 0)), layout.hit(Offset(22f, 15f)))
+		assertEquals(Hit.Ruler, layout.hit(Offset(40f, 15f)))
+		assertEquals(Hit.Grip(0), layout.hit(Offset(22f, 25f)))
+	}
+
+	@Test
+	fun thumbnailsPickTheNearestFrameWithinASlot() {
+		val thumbnails = listOf(Thumbnail(100, ByteArray(0)), Thumbnail(200, ByteArray(0)), Thumbnail(437, ByteArray(0)))
 		assertEquals(100, thumbnailAt(thumbnails, 50)?.tick)
 		assertEquals(100, thumbnailAt(thumbnails, 150)?.tick)
 		assertEquals(200, thumbnailAt(thumbnails, 200)?.tick)
-		assertEquals(200, thumbnailAt(thumbnails, 900)?.tick)
+		assertEquals(437, thumbnailAt(thumbnails, 350)?.tick)
+		assertNull(thumbnailAt(thumbnails, 320))
+		assertNull(thumbnailAt(thumbnails, 900))
 		assertNull(thumbnailAt(emptyList(), 5))
+		assertEquals(200, thumbnailOrLatest(thumbnails, 320)?.tick)
+		assertEquals(437, thumbnailOrLatest(thumbnails, 900)?.tick)
+		assertEquals(100, thumbnailOrLatest(thumbnails, 0)?.tick)
+		assertNull(thumbnailOrLatest(emptyList(), 5))
 	}
 
 	@Test
@@ -156,7 +173,7 @@ class TimelineTest {
 
 	@Test
 	fun clipBodyScrubsAndTitleBarReorders() {
-		val layout = Layout(listOf(a, b), emptyList(), 1f, 10f, 0f, 5f, 20f)
+		val layout = Layout(listOf(a, b), emptyList(), 1f, 10f, 0f, 0f, 5f, 20f, 4f)
 		assertEquals(Hit.Ruler, layout.hit(Offset(50f, 5f)))
 		assertEquals(Hit.Grip(0), layout.hit(Offset(50f, 20f)))
 		assertEquals(Hit.Body(0), layout.hit(Offset(50f, 40f)))

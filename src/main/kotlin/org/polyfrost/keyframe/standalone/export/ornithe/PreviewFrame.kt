@@ -33,7 +33,7 @@ object PreviewFrame {
 
 	fun draw() {
 		val area = PreviewTexture.bounds ?: return
-		if (!Keyframe.previewing) return
+		if (!Keyframe.previewing && !Editor.frozen) return
 		val view = PreviewTexture.target() ?: return
 		val mc = Minecraft.getInstance()
 		val left = (area.left * mc.width).toDouble()
@@ -81,7 +81,6 @@ object PreviewFrame {
 		guiScale = window.scale
 		val displayWidth = mc.width
 		val displayHeight = mc.height
-		// PolyCrosshair and VanillaHUD center on mc.width/height, so those must match the preview while the HUD draws
 		mc.width = area.width * window.scale
 		mc.height = area.height * window.scale
 		try {

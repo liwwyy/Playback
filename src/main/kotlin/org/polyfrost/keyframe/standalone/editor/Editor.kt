@@ -14,21 +14,28 @@ import net.minecraft.client.gui.screens.TitleScreen
 import org.polyfrost.keyframe.standalone.Standalone
 import org.polyfrost.keyframe.standalone.StandaloneConfig
 import org.polyfrost.keyframe.standalone.compat.*
+import org.polyfrost.keyframe.standalone.export.Export
 import org.polyfrost.keyframe.standalone.export.Ffmpeg
 import org.polyfrost.keyframe.standalone.export.PreviewTexture
 import org.polyfrost.keyframe.standalone.export.SizeTarget
 import org.polyfrost.keyframe.standalone.export.ffmpegInstallRoot
 import org.polyfrost.keyframe.standalone.export.formatProblem
+import org.polyfrost.keyframe.standalone.playback.FreeCamera
 import org.polyfrost.keyframe.standalone.playback.Keyframe
 import org.polyfrost.keyframe.standalone.playback.Voice
 import org.polyfrost.keyframe.standalone.recording.Clip
+import org.polyfrost.keyframe.standalone.recording.HighlightKind
 import org.polyfrost.keyframe.standalone.recording.Recorder
 import org.polyfrost.keyframe.standalone.recording.RecordingInfo
 import org.polyfrost.keyframe.standalone.recording.ReplayFile
 import org.polyfrost.keyframe.standalone.recording.ReplayReader
 import org.polyfrost.keyframe.standalone.recording.copyRecords
 import org.polyfrost.keyframe.standalone.recording.decodeClip
+import org.polyfrost.keyframe.standalone.recording.THUMBNAIL_TICKS
 import org.polyfrost.keyframe.standalone.recording.scanRecording
+import org.polyfrost.keyframe.standalone.recording.thumbnailAt
+import org.polyfrost.keyframe.standalone.recording.thumbnailFile
+import org.polyfrost.keyframe.standalone.recording.Thumbnails
 import org.polyfrost.oneconfig.api.hud.v1.HudManager
 import org.polyfrost.oneconfig.api.notifications.v1.Notifications
 import org.polyfrost.oneconfig.utils.v1.NetworkUtils
@@ -46,8 +53,12 @@ private const val MAX_SHUTTLE = 8
 private const val REVERSE_STEP_TICKS = TICKS_PER_SECOND / 2
 internal const val MAX_ZOOM = 64f
 private const val TITLE_TICKS = 3 * TICKS_PER_SECOND
+private const val SWEEP_DELAY_TICKS = 2 * TICKS_PER_SECOND
+private const val STUCK_TICKS = 10 * TICKS_PER_SECOND
 
-data class ContextMenu(val x: Float, val y: Float, val clip: Int?, val title: Int?, val time: Int)
+data class ContextMenu(val x: Float, val y: Float, val clip: Int?, val title: Int?, val time: Int, val key: KeyRef? = null)
+
+data class KeyRef(val clip: Int, val key: Int)
 
 private data class EditorPrefs(val names: Map<String, String> = emptyMap(), val starred: List<String>? = null)
 
@@ -56,6 +67,15 @@ enum class LibraryTab(val title: String) {
 	RECORDINGS("Recordings"),
 	CLIPS("Clips"),
 	STARRED("Favorites"),
+}
+
+internal enum class ClipFilter(val title: String, val matches: (HighlightKind?) -> Boolean) {
+	ALL("All", { true }),
+	MANUAL("Manual", { it == null }),
+	AUTO("Auto", { it != null }),
+	COMBO("Combos", { it == HighlightKind.COMBO }),
+	KILL("Kills", { it == HighlightKind.KILL || it == HighlightKind.FINAL_KILL }),
+	BED("Beds", { it == HighlightKind.BED }),
 }
 
 object Editor {
@@ -74,6 +94,13 @@ object Editor {
 	private var scrubbing = false
 	private var clipboard: TimelineClip? = null
 	private var playingIndex = -1
+	private var detour: Pair<Path, Int>? = null
+	private var detourTicks = 0
+	private var quietTicks = 0
+	private val unreachable = HashSet<Pair<Path, Int>>()
+
+	var frozen = false
+		private set
 
 	var project by mutableStateOf(Project())
 		private set
@@ -85,18 +112,38 @@ object Editor {
 		private set
 	private var selectedClip by mutableStateOf<Int?>(null)
 	private var selectedTitleIndex by mutableStateOf<Int?>(null)
+	private var selectedKeyRef by mutableStateOf<KeyRef?>(null)
 	var selected: Int?
 		get() = selectedClip
 		set(value) {
 			selectedClip = value
-			if (value != null) selectedTitleIndex = null
+			if (value != null) {
+				selectedTitleIndex = null
+				selectedKeyRef = null
+			}
 		}
 	var selectedTitle: Int?
 		get() = selectedTitleIndex
 		set(value) {
 			selectedTitleIndex = value
-			if (value != null) selectedClip = null
+			if (value != null) {
+				selectedClip = null
+				selectedKeyRef = null
+			}
 		}
+	var selectedKey: KeyRef?
+		get() = selectedKeyRef
+		set(value) {
+			selectedKeyRef = value
+			if (value != null) {
+				selectedClip = null
+				selectedTitleIndex = null
+			}
+		}
+	var flying by mutableStateOf(false)
+		private set
+	var flySpeed by mutableFloatStateOf(FreeCamera.speed.toFloat())
+		private set
 	var menu by mutableStateOf<ContextMenu?>(null)
 	var playhead by mutableIntStateOf(0)
 		private set
@@ -112,6 +159,7 @@ object Editor {
 	var blade by mutableStateOf(false)
 	var deleting by mutableStateOf<List<RecordingInfo>?>(null)
 	var libraryTab by mutableStateOf(LibraryTab.ALL)
+	internal var clipFilter by mutableStateOf(ClipFilter.ALL)
 	var starred by mutableStateOf(emptySet<String>())
 		private set
 	var picked by mutableStateOf(emptySet<String>())
@@ -183,6 +231,9 @@ object Editor {
 	}
 
 	private fun leave() {
+		FreeCamera.stopFlying()
+		flying = false
+		selectedKey = null
 		opened = false
 		away = false
 		playing = false
@@ -191,6 +242,8 @@ object Editor {
 		menu = null
 		pendingFile = null
 		previewFile = null
+		detour = null
+		frozen = false
 		PreviewTexture.close()
 		HudManager.viewport = null
 		StandaloneConfig.save()
@@ -201,8 +254,10 @@ object Editor {
 		if (away) return comeBack()
 		exportProblem = formatProblem(StandaloneConfig.encoder, StandaloneConfig.container, StandaloneConfig.colorFormat, StandaloneConfig.sizeTarget != SizeTarget.BEST)
 		update()
-		waiting = pendingFile != null || (Keyframe.previewing && !Keyframe.settled && !scrubbing)
-		live = Keyframe.previewing
+		flying = FreeCamera.fly != null
+		flySpeed = FreeCamera.speed.toFloat()
+		waiting = !frozen && (pendingFile != null || (Keyframe.previewing && !Keyframe.settled && !scrubbing))
+		live = Keyframe.previewing || frozen
 	}
 
 	private fun comeBack() {
@@ -223,16 +278,59 @@ object Editor {
 		}
 		if (!Keyframe.previewing) return
 		if (Keyframe.loaded && mc.gui.screen() !is EditorScreen) mc.gui.setScreen(EditorScreen())
+		if (playing || reversing || scrubbing) {
+			quietTicks = 0
+			if (detour != null) return leaveDetour()
+		}
 		Keyframe.playing = playing && !scrubbing
 		Keyframe.speed = speed
 		Keyframe.clipSpeed = clips.getOrNull(playingIndex)?.speed ?: 1f
 		Voice.volumes = clips.getOrNull(playingIndex)?.volumes.orEmpty()
+		val cameraClip = clips.getOrNull(playingIndex)?.takeIf { detour == null }
+		FreeCamera.load(cameraClip?.camera.orEmpty(), cameraClip?.cameraEase ?: CameraEase.SMOOTH)
 		if (!Keyframe.settled) return
+		if (detour == null) frozen = false
 		when {
 			scrubbing -> followScrub()
 			reversing -> stepBack()
 			playing -> follow()
+			else -> sweep()
 		}
+	}
+
+	private fun sweep() {
+		if (FreeCamera.fly != null) return run { quietTicks = 0 }
+		if (quietTicks < SWEEP_DELAY_TICKS) return run { quietTicks++ }
+		if (!Thumbnails.working) return
+		val next = nextMissing() ?: return run { if (detour != null) leaveDetour() }
+		if (next == detour) {
+			if (++detourTicks > STUCK_TICKS) unreachable += next
+			return
+		}
+		if (detour == null && !Export.ready()) return
+		detour = next
+		detourTicks = 0
+		frozen = true
+		show(next.first, next.second)
+	}
+
+	private fun nextMissing(): Pair<Path, Int>? {
+		val here = Keyframe.tick
+		return clips.flatMap { clip ->
+			val info = info(clip) ?: return@flatMap emptyList()
+			val thumbnails = Thumbnails.of(info)
+			(clip.start until clip.end step THUMBNAIL_TICKS)
+				.map { minOf(it + THUMBNAIL_TICKS / 2, clip.end - 1) }
+				.filter { thumbnailAt(thumbnails, it) == null }
+				.map { info.path to it }
+		}.filter { it !in unreachable }.minWithOrNull(compareBy({ it.first != previewFile }, { it.second < here }, { it.second }))
+	}
+
+	private fun leaveDetour() {
+		detour = null
+		val (index, file, tick) = target() ?: return release()
+		playingIndex = index
+		show(file, tick)
 	}
 
 	private fun stepBack() {
@@ -333,14 +431,21 @@ object Editor {
 	private fun target(): Triple<Int, Path, Int>? {
 		val (index, offset) = locate(clips, playhead) ?: return null
 		val clip = clips[index]
-		return Triple(index, Recorder.replayFile(clip.file), minOf(clip.sourceTick(offset), maxOf(clip.end - 1, clip.start)))
+		return Triple(index, Recorder.replayFile(clip.file), clip.sourceTick(offset).coerceAtMost(maxOf(clip.end - 1, clip.start)))
 	}
 
 	fun seek(time: Int) {
 		scrubbing = false
+		detour = null
+		frozen = false
+		quietTicks = 0
 		movePlayhead(time)
 		val (index, file, tick) = target() ?: return release()
 		playingIndex = index
+		show(file, tick)
+	}
+
+	private fun show(file: Path, tick: Int) {
 		if (Keyframe.previewing && previewFile == file && Keyframe.moveTo(tick)) return
 		pendingFile = file
 		pendingTick = tick
@@ -367,7 +472,7 @@ object Editor {
 	fun shown(tab: LibraryTab): List<RecordingInfo> = when (tab) {
 		LibraryTab.ALL -> library
 		LibraryTab.RECORDINGS -> library.filter { !it.isClipFile }
-		LibraryTab.CLIPS -> library.filter { it.isClipFile }
+		LibraryTab.CLIPS -> library.filter { it.isClipFile && clipFilter.matches(it.highlightKind) }
 		LibraryTab.STARRED -> library.filter { it.key in starred }
 	}
 
@@ -395,6 +500,7 @@ object Editor {
 	fun removeMenus() {
 		val before = total
 		selected = null
+		selectedKey = null
 		commitClips(clips.flatMap { withoutSpans(it, info(it)?.screens.orEmpty()) })
 		val removed = before - total
 		if (removed > 0) Notifications.info("Keyframe", "Removed ${formatTimecode(removed)} where a menu was open")
@@ -412,7 +518,7 @@ object Editor {
 	}
 
 	fun addTitle(at: Int = playhead) {
-		val start = minOf(at, maxOf(total - 1, 0))
+		val start = at.coerceAtMost(maxOf(total - 1, 0))
 		val title = TimelineTitle("Title", start, maxOf(minOf(start + TITLE_TICKS, total), start + 1))
 		commit(project.copy(titles = titles + title))
 		selectedTitle = titles.lastIndex
@@ -465,6 +571,11 @@ object Editor {
 	}
 
 	fun deleteSelected() {
+		selectedKey?.let { ref ->
+			selectedKey = null
+			changeClip(ref.clip) { it.copy(camera = it.camera.filterIndexed { i, _ -> i != ref.key }) }
+			return
+		}
 		selectedTitle?.let { index ->
 			selectedTitle = null
 			commit(project.copy(titles = titles.filterIndexed { i, _ -> i != index }))
@@ -478,7 +589,82 @@ object Editor {
 	fun clear() {
 		selected = null
 		selectedTitle = null
+		selectedKey = null
 		commit(Project())
+	}
+
+	val canFly: Boolean get() = Keyframe.previewing && Keyframe.settled && !waiting
+
+	fun toggleFlying() {
+		if (FreeCamera.fly != null) FreeCamera.stopFlying() else if (canFly) FreeCamera.startFlying(null)
+		flying = FreeCamera.fly != null
+	}
+
+	fun changeFlySpeed(steps: Float) {
+		FreeCamera.changeSpeed(steps)
+		flySpeed = FreeCamera.speed.toFloat()
+	}
+
+	fun addCameraKey() {
+		val (index, offset) = locate(clips, playhead) ?: return
+		val pose = FreeCamera.seen
+		if (!canFly || pose == null) {
+			Notifications.info("Keyframe", "Wait for the preview to catch up, then add the keyframe")
+			return
+		}
+		val tick = clips[index].sourceTick(offset)
+		val keys = withKey(clips[index].camera, CameraKey(tick, pose))
+		changeClip(index) { it.copy(camera = keys) }
+		selectedKey = KeyRef(index, keys.indexOfFirst { it.tick == tick })
+	}
+
+	fun cameraKey(ref: KeyRef): CameraKey? = clips.getOrNull(ref.clip)?.camera?.getOrNull(ref.key)
+
+	fun changeCameraKey(ref: KeyRef, change: (CameraKey) -> CameraKey) {
+		val key = cameraKey(ref) ?: return
+		val next = change(key)
+		val keys = withKey(clips[ref.clip].camera.filterIndexed { i, _ -> i != ref.key }, next)
+		changeClip(ref.clip) { it.copy(camera = keys) }
+		selectedKey = KeyRef(ref.clip, keys.indexOf(next))
+	}
+
+	fun setKeyToView(ref: KeyRef) {
+		val pose = FreeCamera.seen ?: return
+		changeCameraKey(ref) { it.copy(pose = pose) }
+	}
+
+	fun keyTime(ref: KeyRef): Int? {
+		val clip = clips.getOrNull(ref.clip) ?: return null
+		val key = clip.camera.getOrNull(ref.key) ?: return null
+		return startTime(clips, ref.clip) + clip.timelineOffset(key.tick)
+	}
+
+	fun jumpToKey(ref: KeyRef) {
+		keyTime(ref)?.let(::seek)
+	}
+
+	private fun keyTimes(): List<Int> = clips.flatMapIndexed { index, clip ->
+		clip.camera.indices.filter { clip.camera[it].tick in clip.start..clip.end }.mapNotNull { keyTime(KeyRef(index, it)) }
+	}.sorted()
+
+	fun previousKey() {
+		keyTimes().lastOrNull { it < playhead }?.let(::seek)
+	}
+
+	fun nextKey() {
+		keyTimes().firstOrNull { it > playhead }?.let(::seek)
+	}
+
+	fun clearCamera(index: Int) {
+		if (selectedKey?.clip == index) selectedKey = null
+		changeClip(index) { it.copy(camera = emptyList()) }
+	}
+
+	fun finishCameraEdit(before: List<TimelineClip>, ref: KeyRef?) {
+		if (clips == before) return
+		history.push(project.copy(clips = before))
+		afterEdit()
+		selectedKey = ref
 	}
 
 	fun moveClip(from: Int, slot: Int) {
@@ -511,6 +697,7 @@ object Editor {
 	private fun restored() {
 		selected = null
 		selectedTitle = null
+		selectedKey = null
 		afterEdit()
 		seek(playhead)
 	}
@@ -557,7 +744,6 @@ object Editor {
 		thread(name = "Keyframe Reveal", isDaemon = true) {
 			val shown = try {
 				val process = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
-				// explorer.exe exits with 1 even when it worked
 				process.waitFor() == 0 || "win" in os
 			} catch (_: IOException) {
 				false
@@ -599,7 +785,10 @@ object Editor {
 		}
 		val keepFile = keepsFile(info)
 		try {
-			if (keepFile) removeClip(info.path, info.clip!!) else Files.deleteIfExists(info.path)
+			if (keepFile) removeClip(info.path, info.clip!!) else {
+				Files.deleteIfExists(info.path)
+				Files.deleteIfExists(thumbnailFile(info.path))
+			}
 		} catch (e: IOException) {
 			LOGGER.warn("Could not delete {}", info.path, e)
 			Notifications.error("Keyframe", "Could not delete ${label(info)}: ${e.message}")
@@ -610,6 +799,7 @@ object Editor {
 		starred -= info.key
 		if (keepFile) return
 		scans.remove(info.path)
+		Thumbnails.forget(info.path)
 		history.forget(info.fileName)
 		if (clipboard?.file == info.fileName) clipboard = null
 		selected = null

@@ -66,6 +66,8 @@ import org.polyfrost.compose.render.PolyBitmap
 import org.polyfrost.keyframe.standalone.compat.*
 import org.polyfrost.keyframe.standalone.recording.RecordingInfo
 import org.polyfrost.keyframe.standalone.recording.Thumbnail
+import org.polyfrost.keyframe.standalone.recording.Thumbnails
+import org.polyfrost.keyframe.standalone.recording.thumbnailOrLatest
 import org.polyfrost.keyframe.standalone.recording.activityPeak
 import org.polyfrost.oneconfig.api.ui.v1.ExperimentalOneConfigUiApi
 import org.polyfrost.oneconfig.api.ui.v1.theme.OneConfigTheme
@@ -74,6 +76,10 @@ import kotlin.math.ceil
 
 private val RULER_HEIGHT = 16.dp
 private val TITLE_LANE = 20.dp
+private val CAMERA_LANE = 16.dp
+private val KEY_SIZE = 9.dp
+private val KEY_GRAB = 6.dp
+private val CAMERA_COLOR = Color(0xFFE0A33A)
 private val CLIP_GAP = 2.dp
 private val GRIP_HEIGHT = 22.dp
 private val MENU_FLOOR = 2.dp
@@ -100,6 +106,7 @@ internal sealed interface Hit {
 	data class Body(val index: Int) : Hit
 	data class Title(val index: Int) : Hit
 	data class TitleEdge(val index: Int, val atEnd: Boolean) : Hit
+	data class CameraKey(val ref: KeyRef) : Hit
 }
 
 private val Hit.clip: Int?
@@ -107,6 +114,7 @@ private val Hit.clip: Int?
 		is Hit.Body -> index
 		is Hit.Grip -> index
 		is Hit.Edge -> index
+		is Hit.CameraKey -> ref.clip
 		else -> null
 	}
 
@@ -120,7 +128,7 @@ private val Hit.title: Int?
 private fun cursor(hit: Hit): PointerIcon = when {
 	Editor.blade && hit is Hit.Body -> PointerIcon.Crosshair
 	hit is Hit.Edge || hit is Hit.TitleEdge -> PointerIcon.Crosshair
-	hit is Hit.Grip || hit is Hit.Title -> PointerIcon.Hand
+	hit is Hit.Grip || hit is Hit.Title || hit is Hit.CameraKey -> PointerIcon.Hand
 	else -> PointerIcon.Default
 }
 
@@ -130,11 +138,16 @@ internal class Layout(
 	val pixelsPerTick: Float,
 	val rulerHeight: Float,
 	val titleHeight: Float,
+	val cameraHeight: Float,
 	val edgeGrab: Float,
 	val gripHeight: Float,
+	val keyGrab: Float,
 ) {
 	val starts: IntArray = starts(clips)
-	val clipTop: Float get() = rulerHeight + titleHeight
+	val cameraTop: Float get() = rulerHeight + titleHeight
+	val clipTop: Float get() = cameraTop + cameraHeight
+
+	fun keyX(clip: Int, tick: Int): Float = (starts[clip] + clips[clip].timelineOffset(tick)) * pixelsPerTick
 
 	fun left(index: Int): Float = starts[index] * pixelsPerTick
 
@@ -144,6 +157,21 @@ internal class Layout(
 
 	fun hit(position: Offset): Hit {
 		if (position.y < rulerHeight) return Hit.Ruler
+		if (position.y >= cameraTop && position.y < clipTop) {
+			var best: Hit.CameraKey? = null
+			var bestDistance = keyGrab
+			clips.forEachIndexed { clip, timelineClip ->
+				timelineClip.camera.forEachIndexed { key, cameraKey ->
+					if (cameraKey.tick !in timelineClip.start..timelineClip.end) return@forEachIndexed
+					val distance = kotlin.math.abs(keyX(clip, cameraKey.tick) - position.x)
+					if (distance <= bestDistance) {
+						bestDistance = distance
+						best = Hit.CameraKey(KeyRef(clip, key))
+					}
+				}
+			}
+			return best ?: Hit.Ruler
+		}
 		if (position.y < clipTop) {
 			for (index in titles.indices.reversed()) {
 				val left = titles[index].start * pixelsPerTick
@@ -186,12 +214,6 @@ private object ThumbnailImages {
 	}
 }
 
-internal fun thumbnailAt(thumbnails: List<Thumbnail>, tick: Int): Thumbnail? {
-	if (thumbnails.isEmpty()) return null
-	val found = thumbnails.binarySearchBy(tick) { it.tick }
-	return thumbnails[if (found >= 0) found else maxOf(-found - 2, 0)]
-}
-
 @Composable
 internal fun Timeline(modifier: Modifier) {
 	val clipShape = OneConfigTheme.current.backgroundShape.concentric(PANEL_PADDING)
@@ -202,7 +224,7 @@ internal fun Timeline(modifier: Modifier) {
 		val zoom by animateFloatAsState(Editor.zoom, panelMotion())
 		val pixelsPerTick = viewportPx / total * zoom
 		val layout = with(density) {
-			Layout(Editor.clips, Editor.titles, pixelsPerTick, RULER_HEIGHT.toPx(), TITLE_LANE.toPx(), EDGE_GRAB.toPx(), GRIP_HEIGHT.toPx())
+			Layout(Editor.clips, Editor.titles, pixelsPerTick, RULER_HEIGHT.toPx(), TITLE_LANE.toPx(), CAMERA_LANE.toPx(), EDGE_GRAB.toPx(), GRIP_HEIGHT.toPx(), KEY_GRAB.toPx())
 		}
 		val current by rememberUpdatedState(layout)
 		var dragging by remember { mutableStateOf<Int?>(null) }
@@ -216,7 +238,7 @@ internal fun Timeline(modifier: Modifier) {
 		val contentWidth = with(density) { (viewportPx * zoom).toDp() }
 		val selection = remember { Animatable(1f) }
 
-		LaunchedEffect(Editor.selected, Editor.selectedTitle) {
+		LaunchedEffect(Editor.selected, Editor.selectedTitle, Editor.selectedKey) {
 			selection.snapTo(0f)
 			selection.animateTo(1f, tween(SELECT_MILLIS))
 		}
@@ -268,6 +290,11 @@ internal fun Timeline(modifier: Modifier) {
 								val hit = current.hit(start)
 								if (currentEvent.button == PointerButton.Secondary) {
 									val root = coordinates?.localToRoot(start) ?: start
+									if (hit is Hit.CameraKey) {
+										Editor.selectedKey = hit.ref
+										Editor.menu = ContextMenu(root.x, root.y, null, null, current.timeAt(start.x), hit.ref)
+										return@awaitEachGesture
+									}
 									hit.clip?.let { Editor.selected = it }
 									hit.title?.let { Editor.selectedTitle = it }
 									Editor.menu = ContextMenu(root.x, root.y, hit.clip, hit.title, current.timeAt(start.x))
@@ -276,9 +303,10 @@ internal fun Timeline(modifier: Modifier) {
 								if (specialPress(hit, start.x, current)) return@awaitEachGesture
 								when (hit) {
 									Hit.Ruler -> {
-										if (start.y >= current.clipTop) {
+										if (start.y >= current.cameraTop) {
 											Editor.selected = null
 											Editor.selectedTitle = null
+											Editor.selectedKey = null
 										}
 										scrub(start.x) { current }
 									}
@@ -302,6 +330,7 @@ internal fun Timeline(modifier: Modifier) {
 									}
 									is Hit.Title -> dragTitle(hit.index, null, start) { current }
 									is Hit.TitleEdge -> dragTitle(hit.index, hit.atEnd, start) { current }
+									is Hit.CameraKey -> dragKey(hit.ref, start) { current }
 								}
 							}
 						}
@@ -326,6 +355,7 @@ internal fun Timeline(modifier: Modifier) {
 						drawClip(layout, index, clip, clipShape, lerp(clipColor, accent.copy(alpha = 0.45f), highlight), highlight, accent, secondary, dragging == index, visible)
 					}
 					drawCrossfades(layout, accent)
+					drawCameraLane(layout, Editor.selectedKey, selection.value, accent, secondary)
 					dragging?.let {
 						val x = if (slot < layout.clips.size) layout.left(slot) else layout.right(layout.clips.lastIndex)
 						drawRect(accent, Offset(x - 1.dp.toPx(), layout.clipTop), Size(2.dp.toPx(), size.height - layout.clipTop))
@@ -474,6 +504,32 @@ private suspend fun AwaitPointerEventScope.dragTitle(index: Int, atEnd: Boolean?
 	if (moved) Editor.finishTitleEdit(before) else Editor.seek(layout().timeAt(start.x))
 }
 
+private suspend fun AwaitPointerEventScope.dragKey(ref: KeyRef, start: Offset, layout: () -> Layout) {
+	Editor.selectedKey = ref
+	val before = Editor.clips
+	val clip = before[ref.clip]
+	val key = clip.camera[ref.key]
+	val pixelsPerTick = layout().pixelsPerTick
+	var moved = false
+	var placed = key
+	while (true) {
+		val change = awaitPointerEvent().changes.first()
+		if (change.changedToUp()) break
+		if (!moved && (change.position - start).getDistance() < DRAG_SLOP) continue
+		moved = true
+		val delta = ((change.position.x - start.x) / pixelsPerTick * clip.speed).toInt()
+		val tick = Math.clamp((key.tick + delta).toLong(), clip.start, clip.end)
+		val others = clip.camera.filterIndexed { i, _ -> i != ref.key }
+		if (others.any { it.tick == tick }) continue
+		placed = key.copy(tick = tick)
+		Editor.preview(before.toMutableList().apply { set(ref.clip, clip.copy(camera = withKey(others, placed))) })
+	}
+	if (!moved) return Editor.jumpToKey(ref)
+	val index = Editor.clips[ref.clip].camera.indexOf(placed)
+	Editor.finishCameraEdit(before, KeyRef(ref.clip, index))
+	Editor.jumpToKey(KeyRef(ref.clip, index))
+}
+
 private suspend fun AwaitPointerEventScope.reorder(start: Offset, layout: () -> Layout, onSlot: (Int) -> Unit): Int? {
 	var target: Int? = null
 	while (true) {
@@ -505,6 +561,33 @@ private fun DrawScope.drawTitle(layout: Layout, title: TimelineTitle, shape: Sha
 	translate(left, layout.rulerHeight) {
 		drawOutline(outline, TITLE_COLOR.copy(alpha = 0.75f))
 		if (highlight > 0f) drawOutline(outline, accent.copy(alpha = highlight), style = Stroke(1.dp.toPx()))
+	}
+}
+
+private fun DrawScope.drawCameraLane(layout: Layout, selected: KeyRef?, highlight: Float, accent: Color, muted: Color) {
+	val top = layout.cameraTop
+	val middle = top + layout.cameraHeight / 2
+	val half = KEY_SIZE.toPx() / 2
+	drawRect(muted.copy(alpha = 0.06f), Offset(0f, top), Size(size.width, layout.cameraHeight - CLIP_GAP.toPx()))
+	layout.clips.forEachIndexed { clipIndex, clip ->
+		val shown = clip.camera.withIndex().filter { it.value.tick in clip.start..clip.end }
+		if (shown.isEmpty()) return@forEachIndexed
+		val from = if (shown.first().value.tick > clip.start) layout.left(clipIndex) else layout.keyX(clipIndex, shown.first().value.tick)
+		val to = if (shown.last().value.tick < clip.end) layout.right(clipIndex) - CLIP_GAP.toPx() else layout.keyX(clipIndex, shown.last().value.tick)
+		drawLine(CAMERA_COLOR.copy(alpha = 0.45f), Offset(from, middle), Offset(to, middle), 2.dp.toPx())
+		shown.forEach { (keyIndex, key) ->
+			val x = layout.keyX(clipIndex, key.tick)
+			val isSelected = selected == KeyRef(clipIndex, keyIndex)
+			val diamond = Path().apply {
+				moveTo(x, middle - half)
+				lineTo(x + half, middle)
+				lineTo(x, middle + half)
+				lineTo(x - half, middle)
+				close()
+			}
+			drawPath(diamond, if (isSelected) lerp(CAMERA_COLOR, accent, highlight) else CAMERA_COLOR)
+			if (isSelected) drawPath(diamond, Color.White.copy(alpha = highlight), style = Stroke(1.dp.toPx()))
+		}
 	}
 }
 
@@ -543,7 +626,7 @@ private fun DrawScope.drawClip(
 		drawOutline(outline, background.copy(alpha = background.alpha * alpha))
 		clipPath(Path().apply { addOutline(outline) }) {
 			val info = Editor.info(clip)
-			val thumbnails = info?.thumbnails.orEmpty()
+			val thumbnails = info?.let(Thumbnails::of).orEmpty()
 			if (thumbnails.isNotEmpty()) {
 				drawThumbnails(thumbnails, clip, layout, width, height, alpha, (visible.start - left)..(visible.endInclusive - left))
 			}
@@ -574,7 +657,7 @@ private fun DrawScope.drawThumbnails(
 	var x = maxOf(0f, (visible.start / wide).toInt() * wide)
 	while (x < minOf(width, visible.endInclusive)) {
 		val tick = clip.sourceTick(((x + wide / 2) / layout.pixelsPerTick).toInt())
-		val image = thumbnailAt(thumbnails, tick)?.let { ThumbnailImages[it] }
+		val image = thumbnailOrLatest(thumbnails, tick)?.let { ThumbnailImages[it] }
 		if (image != null) {
 			drawImage(
 				image,

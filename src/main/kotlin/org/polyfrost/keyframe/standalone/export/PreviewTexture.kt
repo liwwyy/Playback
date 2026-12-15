@@ -2,7 +2,7 @@ package org.polyfrost.keyframe.standalone.export
 
 import androidx.compose.ui.geometry.Rect
 import com.mojang.blaze3d.systems.RenderSystem
-//? if >=1.21.8 {
+//? if >=1.21.11 {
 import com.mojang.renderpearl.api.textures.GpuTexture
 import com.mojang.renderpearl.api.textures.GpuTextureView
 //?}
@@ -12,6 +12,8 @@ import org.lwjgl.opengl.GL11
 import org.lwjgl.opengl.GL30
 import org.polyfrost.keyframe.standalone.compat.*
 import org.polyfrost.keyframe.standalone.editor.Crop
+import org.polyfrost.keyframe.standalone.editor.Editor
+import org.polyfrost.keyframe.standalone.recording.Thumbnails
 
 object PreviewTexture {
 	private var texture: GpuTexture? = null
@@ -32,6 +34,8 @@ object PreviewTexture {
 	fun capture() {
 		val texture = texture ?: return
 		val source = Minecraft.getInstance().gameRenderer.mainRenderTarget().colorTexture ?: return
+		Thumbnails.offer(source)
+		if (Editor.frozen) return
 		val width = texture.getWidth(0)
 		val height = texture.getHeight(0)
 		if (source.getWidth(0) != width || source.getHeight(0) != height) return

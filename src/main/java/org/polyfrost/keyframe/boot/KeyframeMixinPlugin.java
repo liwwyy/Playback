@@ -1,5 +1,6 @@
 package org.polyfrost.keyframe.boot;
 
+import net.fabricmc.loader.api.FabricLoader;
 import org.objectweb.asm.tree.ClassNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
@@ -9,11 +10,8 @@ import java.util.Set;
 
 public class KeyframeMixinPlugin implements IMixinConfigPlugin {
 
-    private boolean standalone;
-
     @Override
     public void onLoad(String mixinPackage) {
-        standalone = mixinPackage.startsWith("org.polyfrost.keyframe.standalone.");
     }
 
     @Override
@@ -23,7 +21,12 @@ public class KeyframeMixinPlugin implements IMixinConfigPlugin {
 
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        return KeyframeEntrypoint.flashback() != standalone;
+        if (mixinClassName.endsWith("_OverflowAnimations") && !(loaded("overflowanimations") && loaded("mixinsquared"))) return false;
+        return !KeyframeEntrypoint.flashback();
+    }
+
+    private static boolean loaded(String mod) {
+        return FabricLoader.getInstance().isModLoaded(mod);
     }
 
     @Override

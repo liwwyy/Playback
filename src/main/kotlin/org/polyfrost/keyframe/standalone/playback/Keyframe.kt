@@ -13,7 +13,9 @@ import net.minecraft.client.multiplayer.ClientLevel
 import net.minecraft.client.multiplayer.ClientConfigurationPacketListenerImpl
 import net.minecraft.client.multiplayer.ClientRegistryLayer
 import net.minecraft.client.multiplayer.CommonListenerCookie
-//? if >=1.21.10
+//? if >=26.4
+import net.minecraft.commands.SuggestionBox
+//? if >=1.21.11
 import net.minecraft.client.multiplayer.LevelLoadTracker
 import net.minecraft.client.player.LocalPlayer
 import net.minecraft.client.telemetry.TelemetryEventSender
@@ -40,8 +42,15 @@ import com.mojang.serialization.JsonOps
 //? if >=26.1 {
 import net.minecraft.client.multiplayer.chat.GuiMessage
 import net.minecraft.client.multiplayer.chat.GuiMessageSource
-//?} else
-/*import net.minecraft.client.GuiMessage*/
+import net.minecraft.client.multiplayer.chat.GuiMessageTag
+//?} else {
+/*import net.minecraft.client.GuiMessage
+*///?}
+import net.minecraft.client.multiplayer.chat.ChatListener
+import net.minecraft.network.chat.ChatType
+import net.minecraft.network.chat.PlayerChatMessage
+import org.polyfrost.keyframe.standalone.mixin.Mixin_ChatListener_Chat
+import java.time.Instant
 import net.minecraft.core.RegistryAccess
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.network.chat.Component
@@ -65,11 +74,14 @@ object Keyframe : KeyframeCore() {
 			CommonPacketTypes.CLIENTBOUND_TRANSFER,
 			CookiePacketTypes.CLIENTBOUND_COOKIE_REQUEST,
 			CommonPacketTypes.CLIENTBOUND_STORE_COOKIE,
-			//? if >=1.21.10 {
+			//? if >=1.21.11 {
 			CommonPacketTypes.CLIENTBOUND_SHOW_DIALOG,
 			ConfigurationPacketTypes.CLIENTBOUND_CODE_OF_CONDUCT,
 			//?}
-			GamePacketTypes.CLIENTBOUND_COMMANDS,
+			//? if >=26.4 {
+			CommonPacketTypes.CLIENTBOUND_COMMANDS,
+			//?} else
+			//GamePacketTypes.CLIENTBOUND_COMMANDS,
 		)
 	}
 	override val blockedConfig by lazy { packetIds(ConfigurationProtocols.CLIENTBOUND_TEMPLATE.details(), BLOCKED_TYPES) }
@@ -90,7 +102,7 @@ object Keyframe : KeyframeCore() {
 		playIds(setOf(GamePacketTypes.CLIENTBOUND_SYSTEM_CHAT, GamePacketTypes.CLIENTBOUND_PLAYER_CHAT, GamePacketTypes.CLIENTBOUND_DISGUISED_CHAT))
 	}
 
-	//? if >=1.21.10 {
+	//? if >=1.21.11 {
 	override val hidesLoadingScreen = true
 
 	override val levelReady: Boolean
@@ -141,7 +153,7 @@ object Keyframe : KeyframeCore() {
 	}
 
 	override fun stopped() {
-		//? if >=1.21.10
+		//? if >=1.21.11
 		Minecraft.getInstance().gui.hud.chat.discardDraft()
 	}
 
@@ -181,6 +193,34 @@ object Keyframe : KeyframeCore() {
 		hud.chat.rescaleChat()
 	}
 
+	fun showSystemChat(message: Component, overlay: Boolean) {
+		val hud = Minecraft.getInstance().gui.hud
+		//? if >=26.1 {
+		hud.chat.addServerSystemMessage(message)
+		//?} else
+		/*if (overlay) hud.setOverlayMessage(message, false) else hud.chat.addMessage(message)*/
+	}
+
+	fun showOverlay(message: Component) = Minecraft.getInstance().gui.hud.setOverlayMessage(message, false)
+
+	fun showPlayerChat(listener: ChatListener, message: PlayerChatMessage, bound: ChatType.Bound) {
+		if (message.isFullyFiltered) return
+		val decorated = bound.decorate(message.decoratedContent())
+		val tag = (listener as Mixin_ChatListener_Chat).`keyframe$evaluateTrustLevel`(message, decorated, Instant.now()).createTag(message)
+		//? if >=26.1 {
+		Minecraft.getInstance().gui.hud.chat.addPlayerMessage(decorated, message.signature(), tag)
+		//?} else
+		/*Minecraft.getInstance().gui.hud.chat.addMessage(decorated, message.signature(), tag)*/
+	}
+
+	fun showDisguisedChat(message: Component, bound: ChatType.Bound) {
+		val decorated = bound.decorate(message)
+		//? if >=26.1 {
+		Minecraft.getInstance().gui.hud.chat.addPlayerMessage(decorated, null, GuiMessageTag.system())
+		//?} else
+		/*Minecraft.getInstance().gui.hud.chat.addMessage(decorated)*/
+	}
+
 	private fun chatOps(): DynamicOps<JsonElement> =
 		(Minecraft.getInstance().level?.registryAccess() ?: RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY))
 			.createSerializationContext(JsonOps.INSTANCE)
@@ -199,7 +239,7 @@ object Keyframe : KeyframeCore() {
 	}
 
 	private fun cookie(header: ReplayHeader) = CommonListenerCookie(
-		//? if >=1.21.10
+		//? if >=1.21.11
 		LevelLoadTracker(),
 		GameProfile(header.uuid, header.name),
 		//? if >=26.2 {
@@ -213,15 +253,14 @@ object Keyframe : KeyframeCore() {
 		null,
 		mapOf(),
 		null,
-		//? if >=1.21.10 {
+		//? if >=1.21.11 {
 		mapOf(),
 		ServerLinks.EMPTY,
 		hashMapOf(),
 		false,
-		//?} elif >=1.21.4 {
-		/*mapOf(),
-		ServerLinks.EMPTY,
-		*///?} else {
+		//? if >=26.4
+		SuggestionBox.EMPTY,
+		//?} else {
 		/*false,
 		mapOf(),
 		ServerLinks.EMPTY,

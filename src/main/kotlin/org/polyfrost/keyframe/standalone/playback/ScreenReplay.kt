@@ -1,10 +1,10 @@
 package org.polyfrost.keyframe.standalone.playback
 
 //? if >=1.21.1 {
-//? if >=1.21.10
+//? if >=1.21.11
 import com.mojang.blaze3d.platform.cursor.CursorType
 import net.minecraft.client.gui.GuiGraphicsExtractor
-//? if >=1.21.4 {
+//? if >=1.21.11 {
 import net.minecraft.client.gui.components.AbstractScrollArea
 //?} else
 /*import net.minecraft.client.gui.components.AbstractSelectionList*/
@@ -17,17 +17,19 @@ import net.minecraft.client.gui.screens.PauseScreen
 import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen
 import net.minecraft.client.gui.screens.inventory.InventoryScreen
 import net.minecraft.client.player.LocalPlayer
-//? if >=1.21.8
-import net.minecraft.client.renderer.RenderPipelines
+//? if >=1.21.11
+import net.minecraft.client.gui.GuiPipeline
 import net.minecraft.core.registries.BuiltInRegistries
 import net.minecraft.resources.Identifier
 import net.minecraft.world.scores.DisplaySlot
+import org.polyfrost.keyframe.standalone.mixin.Mixin_ChatComponent_Chat
 import org.polyfrost.keyframe.standalone.mixin.Mixin_CreativeModeInventoryScreen_ScreenState
 import org.polyfrost.keyframe.standalone.mixin.Mixin_EditBox_ScreenState
 //?}
 import net.minecraft.client.DeltaTracker
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.screens.Screen
+import org.polyfrost.keyframe.compat.ChattingCompat
 import org.polyfrost.keyframe.standalone.Standalone
 import org.polyfrost.keyframe.standalone.compat.*
 import org.polyfrost.keyframe.standalone.export.Export
@@ -35,6 +37,8 @@ import org.polyfrost.keyframe.standalone.export.PreviewFrame
 import org.polyfrost.keyframe.standalone.recording.ReplayFile
 import org.polyfrost.keyframe.standalone.recording.ReplayReader
 import org.polyfrost.keyframe.standalone.recording.ReplayRecord
+import org.polyfrost.oneconfig.api.hud.v1.HudManager
+import org.polyfrost.oneconfig.api.ui.v1.keybind.KeyPressMode
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -51,6 +55,8 @@ private const val DEBUG_OVERLAY = 1
 private const val TAB_LIST = 2
 private const val HIDE_GUI = 4
 private const val PROFILER_CHART = 8
+private const val CHAT_PEEK = 16
+private const val HUDS_HIDDEN_BY_KEY = 32
 private const val UNRECORDED_SCREEN_GRACE_TICKS = 2
 
 class CursorSample(override val time: Double, val x: Float, val y: Float, val guiScale: Int) : Timed {
@@ -85,6 +91,10 @@ data class ScreenState(
 	val editBoxes: List<String>,
 	val scrollAreas: List<Double>,
 	val profilerChart: Boolean = false,
+	val chatPeek: Boolean = false,
+	val chatScroll: Int = 0,
+	val hudsHiddenByKey: Boolean = false,
+	val hudKeys: List<String> = emptyList(),
 )
 
 internal fun encodeScreenState(state: ScreenState): ByteArray {
@@ -94,7 +104,9 @@ internal fun encodeScreenState(state: ScreenState): ByteArray {
 			(if (state.debugOverlay) DEBUG_OVERLAY else 0) or
 				(if (state.tabList) TAB_LIST else 0) or
 				(if (state.hideGui) HIDE_GUI else 0) or
-				(if (state.profilerChart) PROFILER_CHART else 0),
+				(if (state.profilerChart) PROFILER_CHART else 0) or
+				(if (state.chatPeek) CHAT_PEEK else 0) or
+				(if (state.hudsHiddenByKey) HUDS_HIDDEN_BY_KEY else 0),
 		)
 		writeText(state.screen)
 		writeText(state.creativeTab)
@@ -103,6 +115,9 @@ internal fun encodeScreenState(state: ScreenState): ByteArray {
 		state.editBoxes.forEach { writeText(it) }
 		writeInt(state.scrollAreas.size)
 		state.scrollAreas.forEach { writeDouble(it) }
+		writeInt(state.chatScroll)
+		writeInt(state.hudKeys.size)
+		state.hudKeys.forEach { writeText(it) }
 	}
 	return bytes.toByteArray()
 }
@@ -120,6 +135,10 @@ internal fun decodeScreenState(payload: ByteArray): ScreenState? = try {
 			readList { readText() },
 			readList { readDouble() },
 			flags and PROFILER_CHART != 0,
+			flags and CHAT_PEEK != 0,
+			if (available() == 0) 0 else readInt(),
+			flags and HUDS_HIDDEN_BY_KEY != 0,
+			if (available() == 0) emptyList() else readList { readText() },
 		)
 	}
 } catch (_: IOException) {
@@ -187,6 +206,7 @@ abstract class ScreenReplayCore {
 	private var ownDebugOverlay = false
 	private var ownHideGui = false
 	private var ownProfilerChart = false
+	private var ownChatPeek = false
 
 	protected abstract fun applyToScreen(screen: Screen, state: ScreenState)
 
@@ -196,11 +216,14 @@ abstract class ScreenReplayCore {
 
 	protected abstract fun adopted(screen: Screen)
 
+	protected abstract var chatScroll: Int
+
 	fun begin(reader: ReplayReader) {
 		val mc = Minecraft.getInstance()
 		ownDebugOverlay = mc.debugEntries.isOverlayVisible
 		ownHideGui = mc.gui.hud.isHidden
 		ownProfilerChart = mc.profilerChart
+		ownChatPeek = ChattingCompat.peeking()
 		this.reader = reader
 		track = SampleTrack(::interpolateCursor) { generateSequence(reader::next).firstNotNullOfOrNull(::decodeCursor) }
 	}
@@ -215,7 +238,9 @@ abstract class ScreenReplayCore {
 		mismatchSince = -1
 		state = null
 		tabList = false
-		showOverlays(ownDebugOverlay, ownHideGui, ownProfilerChart)
+		showOverlays(ownDebugOverlay, ownHideGui, ownProfilerChart, ownChatPeek)
+		chatScroll = 0
+		HudManager.resetVisibilityKeys()
 	}
 
 	fun onTransition(record: ReplayRecord) {
@@ -236,8 +261,6 @@ abstract class ScreenReplayCore {
 		applyState()
 	}
 
-	// Older recordings have no close for an OpenMenu packet a mod swallowed, so replaying that packet opens a menu the
-	// player never saw. If the live screen still differs from the recorded one after a couple of ticks, switch back.
 	private fun closeUnrecorded() {
 		val name = recorded ?: return
 		if (pending != null || Keyframe.rolling) return
@@ -277,7 +300,9 @@ abstract class ScreenReplayCore {
 		val state = state ?: return
 		if (Keyframe.rolling) return
 		tabList = state.tabList
-		showOverlays(state.debugOverlay, state.hideGui, state.profilerChart)
+		showOverlays(state.debugOverlay, state.hideGui, state.profilerChart, state.chatPeek)
+		chatScroll = state.chatScroll
+		showHudKeys(state.hudsHiddenByKey, state.hudKeys)
 		val screen = (if (Keyframe.previewing) previewed else Minecraft.getInstance().gui.screen()) ?: return
 		if (screen.width == 0 || screen.javaClass.name != state.screen) return
 		try {
@@ -288,11 +313,27 @@ abstract class ScreenReplayCore {
 		}
 	}
 
-	private fun showOverlays(debugOverlay: Boolean, hideGui: Boolean, profilerChart: Boolean) {
+	private fun showOverlays(debugOverlay: Boolean, hideGui: Boolean, profilerChart: Boolean, chatPeek: Boolean) {
+		ChattingCompat.setPeeking(chatPeek)
 		val mc = Minecraft.getInstance()
 		mc.debugEntries.isOverlayVisible = debugOverlay
 		mc.profilerChart = profilerChart
 		if (mc.gui.hud.isHidden != hideGui) mc.gui.hud.toggle()
+	}
+
+	protected fun hudKeys(): List<String> = HudManager.activeInstances.filter { it.visibilityKeyActive }.mapNotNull { it.tree?.id }
+
+	private fun showHudKeys(hiddenByKey: Boolean, ids: List<String>) {
+		if (hiddenByKey != HudManager.allHudsHiddenByKey) {
+			HudManager.resetAllHudsKey()
+			if (hiddenByKey) HudManager.allHudsKeyInput(true, KeyPressMode.Held, 0)
+		}
+		for (hud in HudManager.activeInstances) {
+			val active = hud.tree?.id in ids
+			if (active == hud.visibilityKeyActive) continue
+			hud.resetVisibilityKey()
+			if (active) hud.visibilityKeyInput(true)
+		}
 	}
 
 	fun tabListDown(down: Boolean): Boolean = if (Keyframe.active) tabList else down
@@ -356,7 +397,7 @@ object ScreenReplay : ScreenReplayCore() {
 				edited = true
 			}
 		}
-		//? if >=1.21.4 {
+		//? if >=1.21.11 {
 		widgets.filterIsInstance<AbstractScrollArea>().zip(state.scrollAreas).forEach { (area, amount) ->
 			if (area.scrollAmount() != amount) area.setScrollAmount(amount)
 		}
@@ -385,6 +426,9 @@ object ScreenReplay : ScreenReplayCore() {
 	private fun widgets(screen: Screen): List<GuiEventListener> =
 		flattened(screen.children()) { (it as? ContainerEventHandler)?.children().orEmpty() }
 
+	val typing: Boolean
+		get() = Minecraft.getInstance().gui.screen()?.let(::widgets).orEmpty().any { it is EditBox && it.isFocused }
+
 	fun sampleState(): ByteArray {
 		val mc = Minecraft.getInstance()
 		val screen = mc.gui.screen()
@@ -399,11 +443,15 @@ object ScreenReplay : ScreenReplayCore() {
 				creative?.let { BuiltInRegistries.CREATIVE_MODE_TAB.getKey(it.getSelectedTab())?.toString() }.orEmpty(),
 				(creative as Mixin_CreativeModeInventoryScreen_ScreenState?)?.`keyframe$getScrollOffs`() ?: 0f,
 				widgets.filterIsInstance<EditBox>().map { redactCommand(it.value) },
-				//? if >=1.21.4 {
+				//? if >=1.21.11 {
 				widgets.filterIsInstance<AbstractScrollArea>().map { it.scrollAmount() },
 				//?} else
 				/*widgets.filterIsInstance<AbstractSelectionList<*>>().map { it.scrollAmount },*/
 				mc.profilerChart,
+				ChattingCompat.peeking(),
+				chatScroll,
+				HudManager.allHudsHiddenByKey,
+				hudKeys(),
 			),
 		)
 	}
@@ -419,32 +467,76 @@ object ScreenReplay : ScreenReplayCore() {
 		screen.added()
 	}
 
+	override var chatScroll: Int
+		get() = (Minecraft.getInstance().gui.hud.chat as Mixin_ChatComponent_Chat).`keyframe$getScroll`()
+		set(value) = (Minecraft.getInstance().gui.hud.chat as Mixin_ChatComponent_Chat).`keyframe$setScroll`(value)
+
 	fun previewsChat(): Boolean = previewed is ChatScreen
 
 	fun extractPreview(graphics: GuiGraphicsExtractor, deltaTracker: DeltaTracker) {
+		if (FreeCamera.current != null) return
 		val screen = previewed ?: return
 		PreviewFrame.fitGui(graphics) {
 			val cursor = sample(deltaTracker, graphics)
 			extractingPreview = true
 			try {
 				if (screen.width != graphics.guiWidth() || screen.height != graphics.guiHeight()) screen.init(graphics.guiWidth(), graphics.guiHeight())
-				screen.extractRenderStateWithTooltipAndSubtitles(graphics, cursor?.mouseX ?: -1, cursor?.mouseY ?: -1, deltaTracker.getGameTimeDeltaTicks())
+				//? if >=26.4 {
+				withMouse(graphics, cursor?.mouseX ?: -1, cursor?.mouseY ?: -1) { screen.extractRenderStateWithTooltipAndSubtitles(graphics) }
+				//?} else
+				//screen.extractRenderStateWithTooltipAndSubtitles(graphics, cursor?.mouseX ?: -1, cursor?.mouseY ?: -1, deltaTracker.getGameTimeDeltaTicks())
 				if (cursor != null) drawCursor(graphics, cursor)
 			} catch (e: RuntimeException) {
 				drop(e)
 			} finally {
 				extractingPreview = false
 			}
-			//? if >=1.21.10
+			//? if >=1.21.11
 			graphics.requestCursor(CursorType.DEFAULT)
 		}
 	}
 
+	//? if >=26.4 {
+	fun withMouse(graphics: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, extract: Runnable) {
+		val realX = graphics.mouseX
+		val realY = graphics.mouseY
+		graphics.mouseX = mouseX
+		graphics.mouseY = mouseY
+		try {
+			extract.run()
+		} finally {
+			graphics.mouseX = realX
+			graphics.mouseY = realY
+		}
+	}
+	//?}
+
 	fun extractPreviewDebugOverlay(graphics: GuiGraphicsExtractor) {
-		//? if >=1.21.10 {
+		//? if >=1.21.11 {
 		if (!Keyframe.previewing || !Export.renderHud()) return
 		PreviewFrame.fitGui(graphics) { Minecraft.getInstance().gui.hud.extractDebugOverlay(graphics) }
 		//?}
+	}
+
+	var extractedPreviewToasts = false
+
+	fun extractPreviewToasts(graphics: GuiGraphicsExtractor) {
+		if (!Keyframe.previewing) return
+		extractedPreviewToasts = true
+		if (!Export.renderHud()) return
+		val mc = Minecraft.getInstance()
+		PreviewFrame.fitGui(graphics) {
+			//? if >=26.2 {
+			mc.gui.toastManager().extractRenderState(graphics)
+			//?} elif >=26.1 {
+			/*mc.toastManager.extractRenderState(graphics)*/
+			//?} elif >=1.21.11 {
+			/*mc.toastManager.render(graphics)*/
+			//?} else
+			/*mc.toasts.render(graphics)*/
+		}
+		//? if >=1.21.11
+		graphics.nextStratum()
 	}
 
 	override fun pauseScreen() = PauseScreen(true)
@@ -459,7 +551,7 @@ object ScreenReplay : ScreenReplayCore() {
 			)
 		}
 		PauseScreen::class.java.name -> PauseScreen(true)
-		//? if >=1.21.10 {
+		//? if >=1.21.11 {
 		ChatScreen::class.java.name -> ChatScreen("", false)
 		//?} else
 		/*ChatScreen::class.java.name -> ChatScreen("")*/
@@ -474,7 +566,7 @@ object ScreenReplay : ScreenReplayCore() {
 			deltaTracker.getGameTimeDeltaPartialTick(true),
 			(mc.mouseHandler.getScaledXPos(window) - window.guiScaledWidth / 2).toFloat(),
 			(mc.mouseHandler.getScaledYPos(window) - window.guiScaledHeight / 2).toFloat(),
-			//? if >=1.21.10 {
+			//? if >=1.21.11 {
 			window.guiScale,
 			//?} else
 			/*window.guiScale.toInt(),*/
@@ -484,17 +576,18 @@ object ScreenReplay : ScreenReplayCore() {
 	fun cursor(deltaTracker: DeltaTracker, graphics: GuiGraphicsExtractor): CursorSample? =
 		if (Keyframe.previewing) null else sample(deltaTracker, graphics)
 
+	fun showsReplayedScreen(): Boolean = Keyframe.previewing || FreeCamera.current == null
+
 	private fun sample(deltaTracker: DeltaTracker, graphics: GuiGraphicsExtractor): CursorSample? =
 		sample(deltaTracker, graphics.guiWidth(), graphics.guiHeight())
 
 	fun drawCursor(graphics: GuiGraphicsExtractor, cursor: CursorSample) {
+		if (!showsReplayedScreen()) return
 		val image = SystemCursor.get() ?: return
 		graphics.pose().pushMatrix().translate(cursor.x, cursor.y).scale(image.scale / cursor.guiScale)
-		//? if >=1.21.8 {
-		graphics.blit(RenderPipelines.GUI_TEXTURED, image.texture, -image.hotX, -image.hotY, 0f, 0f, image.width, image.height, image.width, image.height)
-		//?} elif >=1.21.4 {
-		/*graphics.blit(net.minecraft.client.renderer.RenderType::guiTextured, image.texture, -image.hotX, -image.hotY, 0f, 0f, image.width, image.height, image.width, image.height)
-		*///?} else
+		//? if >=1.21.11 {
+		graphics.blit(GuiPipeline.TEXTURED, image.texture, -image.hotX, -image.hotY, 0f, 0f, image.width, image.height, image.width, image.height)
+		//?} else
 		/*graphics.blit(image.texture, -image.hotX, -image.hotY, 0f, 0f, image.width, image.height, image.width, image.height)*/
 		graphics.pose().popMatrix()
 	}
