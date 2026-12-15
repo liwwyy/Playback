@@ -2,7 +2,8 @@ classTweaker v1 official
 
 #? if >=26.3 {
 accessible field net/minecraft/client/renderer/Panorama spin F
-accessible field net/minecraft/client/renderer/texture/AbstractTexture textureView Lcom/mojang/renderpearl/api/textures/GpuTextureView;
+#? if <26.4
+#accessible field net/minecraft/client/renderer/texture/AbstractTexture textureView Lcom/mojang/renderpearl/api/textures/GpuTextureView;
 accessible field net/minecraft/client/player/FirstPersonHandsAndItems mainHandItem Lnet/minecraft/world/item/ItemStack;
 accessible field net/minecraft/client/player/FirstPersonHandsAndItems offHandItem Lnet/minecraft/world/item/ItemStack;
 accessible field net/minecraft/client/player/FirstPersonHandsAndItems mainHandHeight F
@@ -21,8 +22,8 @@ accessible method net/minecraft/client/gui/Hud extractSpyglassOverlay (Lnet/mine
 #? if <26.1
 #accessible method net/minecraft/client/gui/Gui renderSpyglassOverlay (Lnet/minecraft/client/gui/GuiGraphicsExtractor;F)V
 accessible field net/minecraft/network/protocol/game/ClientboundSetCameraPacket cameraId I
-#? if >=1.21.11
-accessible method net/minecraft/client/gui/GuiGraphicsExtractor innerBlit (Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;IIIIFFFFI)V
+#? if >=1.21.11 && <26.4
+#accessible method net/minecraft/client/gui/GuiGraphicsExtractor innerBlit (Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;IIIIFFFFI)V
 #? if 1.21.1
 #accessible method net/minecraft/client/gui/GuiGraphicsExtractor innerBlit (Lnet/minecraft/resources/Identifier;IIIIIFFFFFFFF)V
 #? if <26.3 {
